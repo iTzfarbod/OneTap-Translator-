@@ -1,5 +1,4 @@
 import logging
-import sqlite3
 import asyncio
 import threading
 from datetime import datetime
@@ -40,126 +39,86 @@ logger = logging.getLogger(__name__)
 admin_sessions = set()
 
 
-# ─── دیتابیس ─────────────────────────────────────────────────────────────────
-def get_conn():
-    return sqlite3.connect("nova_bot.db")
+# ─── دیتابیس Supabase ────────────────────────────────────────────────────────
+import requests
 
+SUPABASE_URL = os.environ.get("SUPABASE_URL", "")
+SUPABASE_KEY = os.environ.get("SUPABASE_KEY", "")
+
+def supa_headers():
+    return {
+        "apikey": SUPABASE_KEY,
+        "Authorization": f"Bearer {SUPABASE_KEY}",
+        "Content-Type": "application/json",
+        "Prefer": "resolution=merge-duplicates",
+    }
 
 def init_db():
-    conn = get_conn()
-    c = conn.cursor()
-    c.execute("""
-        CREATE TABLE IF NOT EXISTS channels (
-            channel_id TEXT PRIMARY KEY,
-            channel_title TEXT,
-            channel_username TEXT,
-            owner_id INTEGER,
-            owner_name TEXT,
-            post_count INTEGER DEFAULT 0,
-            added_at TEXT
-        )
-    """)
-    c.execute("""
-        CREATE TABLE IF NOT EXISTS blocked_users (
-            user_id INTEGER PRIMARY KEY
-        )
-    """)
-    c.execute("""
-        CREATE TABLE IF NOT EXISTS translations (
-            msg_id TEXT PRIMARY KEY,
-            translation TEXT
-        )
-    """)
-    conn.commit()
-    conn.close()
+    # جداول رو از Supabase dashboard می‌سازیم، اینجا فقط اتصال رو چک می‌کنیم
+    try:
+        r = requests.get(f"{SUPABASE_URL}/rest/v1/channels?limit=1", headers=supa_headers(), timeout=5)
+        logger.info(f"Supabase connection: {r.status_code}")
+    except Exception as e:
+        logger.error(f"Supabase connection error: {e}")
 
 
 def save_channel(channel_id, title, username, owner_id, owner_name):
-    conn = get_conn()
-    c = conn.cursor()
-    c.execute("""
-        INSERT OR REPLACE INTO channels
-        (channel_id, channel_title, channel_username, owner_id, owner_name, post_count, added_at)
-        VALUES (?, ?, ?, ?, ?, COALESCE((SELECT post_count FROM channels WHERE channel_id=?), 0), ?)
-    """, (channel_id, title, username, owner_id, owner_name, channel_id, datetime.now().strftime("%Y-%m-%d %H:%M")))
-    conn.commit()
-    conn.close()
+    data = {
+        "channel_id": channel_id,
+        "channel_title": title,
+        "channel_username": username,
+        "owner_id": owner_id,
+        "owner_name": owner_name,
+        "added_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
+    }
+    requests.post(f"{SUPABASE_URL}/rest/v1/channels", headers=supa_headers(), json=data, timeout=5)
 
 
 def remove_channel(channel_id):
-    conn = get_conn()
-    c = conn.cursor()
-    c.execute("DELETE FROM channels WHERE channel_id = ?", (channel_id,))
-    conn.commit()
-    conn.close()
+    requests.delete(f"{SUPABASE_URL}/rest/v1/channels?channel_id=eq.{channel_id}", headers=supa_headers(), timeout=5)
 
 
 def increment_post_count(channel_id):
-    conn = get_conn()
-    c = conn.cursor()
-    c.execute("UPDATE channels SET post_count = post_count + 1 WHERE channel_id = ?", (channel_id,))
-    conn.commit()
-    conn.close()
+    # اول مقدار فعلی رو می‌گیریم
+    r = requests.get(f"{SUPABASE_URL}/rest/v1/channels?channel_id=eq.{channel_id}&select=post_count", headers=supa_headers(), timeout=5)
+    rows = r.json()
+    count = rows[0]["post_count"] if rows else 0
+    requests.patch(f"{SUPABASE_URL}/rest/v1/channels?channel_id=eq.{channel_id}", headers=supa_headers(), json={"post_count": count + 1}, timeout=5)
 
 
 def get_user_channels(owner_id):
-    conn = get_conn()
-    c = conn.cursor()
-    c.execute("SELECT channel_id, channel_title, channel_username, post_count FROM channels WHERE owner_id = ?", (owner_id,))
-    rows = c.fetchall()
-    conn.close()
-    return rows
+    r = requests.get(f"{SUPABASE_URL}/rest/v1/channels?owner_id=eq.{owner_id}&select=channel_id,channel_title,channel_username,post_count", headers=supa_headers(), timeout=5)
+    rows = r.json()
+    return [(row["channel_id"], row["channel_title"], row["channel_username"], row["post_count"]) for row in rows]
 
 
 def get_all_channels():
-    conn = get_conn()
-    c = conn.cursor()
-    c.execute("SELECT channel_id, channel_title, channel_username, owner_id, owner_name, post_count, added_at FROM channels")
-    rows = c.fetchall()
-    conn.close()
-    return rows
+    r = requests.get(f"{SUPABASE_URL}/rest/v1/channels?select=channel_id,channel_title,channel_username,owner_id,owner_name,post_count,added_at", headers=supa_headers(), timeout=5)
+    rows = r.json()
+    return [(row["channel_id"], row["channel_title"], row["channel_username"], row["owner_id"], row["owner_name"], row["post_count"], row["added_at"]) for row in rows]
 
 
 def is_blocked(user_id):
-    conn = get_conn()
-    c = conn.cursor()
-    c.execute("SELECT 1 FROM blocked_users WHERE user_id = ?", (user_id,))
-    result = c.fetchone()
-    conn.close()
-    return result is not None
+    r = requests.get(f"{SUPABASE_URL}/rest/v1/blocked_users?user_id=eq.{user_id}", headers=supa_headers(), timeout=5)
+    return len(r.json()) > 0
 
 
 def block_user(user_id):
-    conn = get_conn()
-    c = conn.cursor()
-    c.execute("INSERT OR IGNORE INTO blocked_users (user_id) VALUES (?)", (user_id,))
-    conn.commit()
-    conn.close()
+    requests.post(f"{SUPABASE_URL}/rest/v1/blocked_users", headers=supa_headers(), json={"user_id": user_id}, timeout=5)
 
 
 def unblock_user(user_id):
-    conn = get_conn()
-    c = conn.cursor()
-    c.execute("DELETE FROM blocked_users WHERE user_id = ?", (user_id,))
-    conn.commit()
-    conn.close()
+    requests.delete(f"{SUPABASE_URL}/rest/v1/blocked_users?user_id=eq.{user_id}", headers=supa_headers(), timeout=5)
 
 
 def save_translation(msg_id: str, translation: str):
-    conn = get_conn()
-    c = conn.cursor()
-    c.execute("INSERT OR REPLACE INTO translations (msg_id, translation) VALUES (?, ?)", (msg_id, translation))
-    conn.commit()
-    conn.close()
+    requests.post(f"{SUPABASE_URL}/rest/v1/translations", headers=supa_headers(), json={"msg_id": msg_id, "translation": translation}, timeout=5)
 
 
 def get_translation(msg_id: str):
-    conn = get_conn()
-    c = conn.cursor()
-    c.execute("SELECT translation FROM translations WHERE msg_id = ?", (msg_id,))
-    row = c.fetchone()
-    conn.close()
-    return row[0] if row else None
+    r = requests.get(f"{SUPABASE_URL}/rest/v1/translations?msg_id=eq.{msg_id}&select=translation", headers=supa_headers(), timeout=5)
+    rows = r.json()
+    return rows[0]["translation"] if rows else None
 
 
 # ─── شناسایی چنل ─────────────────────────────────────────────────────────────
